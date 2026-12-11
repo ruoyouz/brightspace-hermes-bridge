@@ -1,0 +1,12 @@
+name: brightspace-hermes-bridge
+version: "0.2.1"
+description: Read Brightspace courses and download coursework through the Hermes browser.
+author: Brightspace Hermes Bridge contributors
+provides_tools:
+  - brightspace_courses
+  - brightspace_coursework
+  - brightspace_content
+  - brightspace_files
+  - brightspace_people
+  - brightspace_submissions
+  - brightspace_session
