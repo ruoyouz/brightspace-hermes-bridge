@@ -1,5 +1,5 @@
 name: brightspace-hermes-bridge
-version: "0.3.0"
+version: "0.3.1"
 description: Read Brightspace courses and download coursework through the Hermes browser.
 author: Brightspace Hermes Bridge contributors
 manifest_version: 2
@@ -38,6 +38,8 @@ optional_env:
     description: Include active enrollments by default.
   - name: BRIGHTSPACE_BROWSER_TIMEOUT
     description: Browser call timeout in seconds.
+  - name: BRIGHTSPACE_DOWNLOAD_ROOT
+    description: Local directory that contains all download, sync, and calendar export destinations.
   - name: BRIGHTSPACE_MAX_FILE_MB
     description: Per-file cap in MiB. Zero means no cap.
   - name: BRIGHTSPACE_MEDIA_ORIGINS

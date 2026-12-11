@@ -3,9 +3,12 @@
 import fcntl
 import hashlib
 import json
+import os
 import socket
+import sys
 import tempfile
 import uuid
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from threading import Event, Thread
@@ -15,7 +18,7 @@ from .bridge_files import atomic_json
 from .operations import TOOLS
 
 PLUGIN = "brightspace-hermes-bridge"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 ROOT = Path(__file__).resolve().parent
 SESSION_COOKIES = {}
 
@@ -53,6 +56,9 @@ def settings():
         origin(url.strip()) for url in env("LOGIN_ORIGINS").split(",") if url.strip()
     }
     media_origins = {origin(url.strip()) for url in env("MEDIA_ORIGINS").split(",") if url.strip()}
+    download_root = Path(env("DOWNLOAD_ROOT").strip() or Path.home() / "Documents" / "Brightspace").expanduser()
+    if not download_root.is_absolute():
+        raise ValueError("BRIGHTSPACE_DOWNLOAD_ROOT must be an absolute path.")
     timeout = int(env("BROWSER_TIMEOUT", "120"))
     max_file = int(env("MAX_FILE_MB", "0").strip() or "0")
     if not 20 <= timeout <= 1800:
@@ -68,7 +74,7 @@ def settings():
         "submit_selector": env("SUBMIT_SELECTOR"), "login_button_selector": env("LOGIN_BUTTON_SELECTOR"),
         "duo_push": flag("DUO_AUTO_PUSH", "true"), "save_cookies": flag("SAVE_COOKIES", "true"),
         "active_only": flag("ACTIVE_ONLY", "true"), "timeout": timeout,
-        "max_file": max_file * 1024**2 if max_file else None,
+        "max_file": max_file * 1024**2 if max_file else None, "download_root": str(download_root),
     }
 
 
@@ -118,13 +124,25 @@ def run(ctx, action, args, **context):
     return json.dumps(result, ensure_ascii=False)
 
 
+@contextmanager
+def browser_directory():
+    # sockaddr_un.sun_path includes one byte for the terminator.
+    max_path_bytes = 103 if sys.platform == "darwin" else 107
+    with tempfile.TemporaryDirectory(prefix="hermes-bs-", dir=tempfile.gettempdir()) as directory:
+        if len(os.fsencode(Path(directory) / "bridge.sock")) <= max_path_bytes:
+            yield directory
+            return
+    with tempfile.TemporaryDirectory(prefix="hermes-bs-", dir="/tmp") as directory:
+        yield directory
+
+
 def browser_call(ctx, payload, session, context):
     # Browser Use runs its Python driver on the Hermes host. Pass secrets only
     # through a one-shot local socket in a private temporary directory.
     config = payload["settings"]
     stop = Event()
     reply = []
-    with tempfile.TemporaryDirectory(prefix="hermes-bs-", dir="/tmp") as temporary, socket.socket(
+    with browser_directory() as temporary, socket.socket(
         socket.AF_UNIX, socket.SOCK_STREAM
     ) as listener:
         endpoint = str(Path(temporary) / "bridge.sock")
@@ -288,8 +306,8 @@ FIELDS = {
     "submissionId": ("Individual submission ID", Kind.ID),
     "daysAhead": ("Number of days from today", Kind.NUMBER, 1, 365),
     "reminderMinutesBefore": ("Display reminder in minutes before each deadline", Kind.NUMBER, 0, 40320),
-    "downloadPath": ("Absolute path to an existing directory on the Hermes host chosen by the user", Kind.TEXT),
-    "syncFolder": ("An existing local sync folder to check for saved files", Kind.TEXT),
+    "downloadPath": ("Existing absolute directory under the user's Brightspace download root on the Hermes host", Kind.TEXT),
+    "syncFolder": ("An existing local folder under the user's Brightspace download root", Kind.TEXT),
     "coursePath": ("Course file path or same-tenant course file link", Kind.TEXT),
     "activeOnly": ("Filter to active courses or submissions without published graded feedback", Kind.FLAG),
     "from": ("Start date and time in ISO 8601", Kind.TEXT),

@@ -34,6 +34,7 @@ Set these variables in `$HERMES_HOME/.env` or in the environment that starts Her
 | `BRIGHTSPACE_DUO_AUTO_PUSH` | Optional | Defaults to `true`, so the bridge selects Duo Push if Duo presents a choice. You still approve the request in Duo Mobile. Set it to `false` if you want to choose the method yourself in the browser. |
 | `BRIGHTSPACE_ACTIVE_ONLY` | Optional | Defaults to `true`, so requests across your enrollments start with active courses. Set it to `false` to include inactive enrollments in those requests. |
 | `BRIGHTSPACE_BROWSER_TIMEOUT` | Optional | Caps each call to Hermes’ browser tool in seconds. The default is `120` and allowed values are `20` through `1800`. |
+| `BRIGHTSPACE_DOWNLOAD_ROOT` | Optional | Sets the directory on the Hermes host that contains all download, sync, and calendar export destinations. It defaults to `~/Documents/Brightspace`. Use an absolute path or a path beginning with `~/`. Hermes’ write policy, including `HERMES_WRITE_SAFE_ROOT` when set, also applies. |
 | `BRIGHTSPACE_MAX_FILE_MB` | Optional | Optionally limits individual downloads and attachments in MiB to control bandwidth and disk use. Leave it unset or set it to `0` for no per-file cap. The browser deadline and the bulk sync limit (`maxTotalMB`) still apply. |
 | `BRIGHTSPACE_MEDIA_ORIGINS` | Optional | Lists additional HTTPS video-player origins the bridge may open to look for captions, such as `https://video.example.edu`. Separate multiple origins with commas. |
 
@@ -77,4 +78,4 @@ The bridge can reuse cookies across browser sessions within one Hermes process. 
 
 Multi-source results report when a source could not be read.
 
-Give Hermes an existing absolute directory on its host for downloads. Calendar exports default to `~/Documents/Brightspace` and create that directory when exporting there. PDF text requires `pdftotext` on the Hermes host or `pypdf` in Hermes’ Python environment. Office and plain-text formats are read in Python. Video transcripts depend on the caption tracks and transcript UI the player exposes to the browser. Staff tools require the corresponding Brightspace permissions.
+Choose an existing absolute directory inside the Brightspace download root for downloads and sync. Calendar exports default to that root and create it when needed. Hermes’ write guard checks each output file and each directory the bridge creates. PDF text requires `pdftotext` on the Hermes host or `pypdf` in Hermes’ Python environment. Office and plain-text formats are read in Python. Video transcripts depend on the caption tracks and transcript UI the player exposes to the browser. Staff tools require the corresponding Brightspace permissions.

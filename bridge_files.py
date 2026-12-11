@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from email.message import Message
@@ -17,14 +18,22 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 
-def atomic_json(path, value):
-    atomic_write(path, json.dumps(value, ensure_ascii=False).encode(), replace=True)
+class DestinationDenied(ValueError):
+    """A path selected for a course file was refused."""
 
 
-def atomic_write(path, content, *, replace):
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".brightspace-", delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
+def atomic_json(path, value, *, validate=None):
+    atomic_write(path, json.dumps(value, ensure_ascii=False).encode(), replace=True, validate=validate)
+
+
+def atomic_write(path, content, *, replace, validate=None):
+    temporary = path.parent / (".brightspace-" + uuid.uuid4().hex)
+    if validate is not None:
+        validate(path)
+        validate(temporary)
+    stream = open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, 0o600))
+    try:
+        with stream:
             if isinstance(content, Path):
                 with content.open("rb") as source:
                     shutil.copyfileobj(source, stream)
@@ -32,32 +41,67 @@ def atomic_write(path, content, *, replace):
                 stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-            if replace:
-                temporary.replace(path)
-            else:
-                os.link(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        if validate is not None:
+            validate(path)
+        if replace:
+            temporary.replace(path)
+        else:
+            os.link(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
-def destination(value=None):
-    if value is None:
-        folder = Path.home() / "Documents" / "Brightspace"
-        folder.mkdir(parents=True, exist_ok=True)
-        return folder.resolve()
-    folder = Path(value)
-    if not folder.is_absolute() or not folder.is_dir():
-        raise ValueError("Choose an existing absolute download directory on the Hermes host.")
-    target = folder.resolve()
-    protected_roots = {Path("/"), Path("/System"), Path("/Library"), Path("/etc"), Path("/usr"), Path("/bin"),
-                       Path("/sbin"), Path("/private/etc"), Path("/private/var/db"), Path("/proc"), Path("/sys"),
-                       Path("/dev"), Path("/boot"), Path("/var"), Path("/private/var"), Path("/home"), Path("/Users")}
-    protected_parts = {".git", ".ssh", ".hermes", ".codex", ".aws", ".gnupg", ".config", ".agents"}
-    if (target in protected_roots or any(root in target.parents for root in protected_roots -
-            {Path("/"), Path("/home"), Path("/Users"), Path("/var"), Path("/private/var")})
-            or protected_parts.intersection(target.parts)):
-        raise ValueError("Choose a directory outside system and credential locations.")
-    return target
+class OutputPaths:
+    """Hermes write policy and the user-configured boundary for coursework files."""
+
+    def __init__(self, root=None):
+        self.root = Path(root or Path.home() / "Documents" / "Brightspace").expanduser().resolve()
+
+    @staticmethod
+    def require_write(path):
+        from agent.file_safety import get_write_denied_error
+
+        if denied := get_write_denied_error(str(path)):
+            raise DestinationDenied(denied)
+
+    def checked(self, path):
+        self.require_write(path)
+        resolved = path.resolve()
+        if not resolved.is_relative_to(self.root):
+            raise DestinationDenied(f"Choose a location inside the Brightspace download root ({self.root}).")
+        return resolved
+
+    def destination(self, value=None):
+        if value is None:
+            return self.make_directory(self.root)
+        folder = Path(value)
+        if not folder.is_absolute():
+            raise DestinationDenied("Choose an existing absolute directory inside the Brightspace download root.")
+        target = self.checked(folder)
+        if not target.is_dir():
+            raise DestinationDenied("Choose an existing absolute directory inside the Brightspace download root.")
+        return target
+
+    def make_directory(self, path):
+        target = self.checked(path)
+        missing = []
+        parent = target
+        while not parent.is_dir():
+            self.require_write(parent)
+            missing.append(parent)
+            parent = parent.parent
+        for folder in reversed(missing):
+            self.require_write(folder)
+            folder.mkdir(exist_ok=True)
+        return self.checked(path)
+
+    def file(self, path):
+        self.checked(path.parent)
+        self.checked(path)
+        if path.is_symlink():
+            raise DestinationDenied("The destination file is a symbolic link.")
+        if path.exists() and not path.is_file():
+            raise DestinationDenied("Choose a regular file destination.")
 
 
 def safe_name(name, fallback="brightspace-file"):
@@ -76,19 +120,18 @@ def content_size(content):
     return content.stat().st_size if isinstance(content, Path) else len(content)
 
 
-def save_file(folder, name, content, existing="keep_both"):
+def save_file(paths, folder, name, content, existing="keep_both"):
     target = folder / safe_name(name)
-    if target.is_symlink():
-        raise ValueError("The destination file is a symbolic link.")
     if existing == "replace":
-        atomic_write(target, content, replace=True)
+        atomic_write(target, content, replace=True, validate=paths.file)
         return target, True
     size = content_size(content)
     for copy in range(1000):
         path = target if not copy else target.with_stem(f"{target.stem} ({copy})")
-        if not path.exists() and not path.is_symlink():
+        paths.file(path)
+        if not path.exists():
             try:
-                atomic_write(path, content, replace=False)
+                atomic_write(path, content, replace=False, validate=paths.file)
                 return path, True
             except FileExistsError:
                 pass
@@ -268,7 +311,7 @@ def ics_fold(line):
     return b"\r\n".join(rows)
 
 
-def calendar_file(folder, name, items, hostname, complete, reminder):
+def calendar_file(paths, folder, name, items, hostname, complete, reminder):
     def stamp(value):
         return value.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
@@ -295,12 +338,12 @@ def calendar_file(folder, name, items, hostname, complete, reminder):
     for copy in range(1000):
         target = folder / (name + (f" ({copy})" if copy else "") + ".ics")
         try:
-            atomic_write(target, content, replace=False)
+            atomic_write(target, content, replace=False, validate=paths.file)
             return str(target)
         except FileExistsError:
             if not target.is_symlink() and target.is_file():
                 with target.open("rb") as stream:
                     if identifier.encode() in stream.read(512):
-                        atomic_write(target, content, replace=True)
+                        atomic_write(target, content, replace=True, validate=paths.file)
                         return str(target)
     raise ValueError("No available filename for the calendar export.")

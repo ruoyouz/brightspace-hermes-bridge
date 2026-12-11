@@ -7,9 +7,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
 
 if __package__:
-    from .bridge_files import atomic_json, calendar_file, content_size, destination, extract, file_name, markup, safe_name, save_file, text_of
+    from .bridge_files import DestinationDenied, OutputPaths, atomic_json, calendar_file, content_size, extract, file_name, markup, safe_name, save_file, text_of
 else:
-    from bridge_files import atomic_json, calendar_file, content_size, destination, extract, file_name, markup, safe_name, save_file, text_of
+    from bridge_files import DestinationDenied, OutputPaths, atomic_json, calendar_file, content_size, extract, file_name, markup, safe_name, save_file, text_of
 
 
 TOOLS = {
@@ -113,6 +113,7 @@ class CourseTools:
     def __init__(self, browser, args):
         self.b = browser
         self.args = args
+        self.outputs = OutputPaths(browser.cfg.get("download_root"))
         self.cid = args.get("courseId")
         self.errors = []
         self.cache = {}
@@ -362,11 +363,11 @@ class CourseTools:
         return self.result(items=[{key: value for key, value in row.items() if key != "date"} for row in items])
 
     def export_due_dates_calendar(self):
-        folder = destination(self.args.get("downloadPath"))
+        folder = self.outputs.destination(self.args.get("downloadPath"))
         items, skipped = self.deadlines(export=True)
         complete = not self.errors
         filename = "brightspace-due-dates" + (f"-course-{self.cid}" if self.cid else "") + ("" if complete else "-partial")
-        path = calendar_file(folder, filename, items, urlsplit(self.b.base).hostname, complete,
+        path = calendar_file(self.outputs, folder, filename, items, urlsplit(self.b.base).hostname, complete,
                              self.args.get("reminderMinutesBefore")) if items else None
         return self.result(exported=path is not None, path=path, eventCount=len(items), skippedAlreadyDone=skipped,
                            items=[{key: value for key, value in row.items() if key != "date"} for row in items])
@@ -789,7 +790,7 @@ class CourseTools:
             size = content_size(blob)
             folder = self.args.get("downloadPath")
             if folder:
-                target, written = save_file(destination(folder), name, blob)
+                target, written = save_file(self.outputs, self.outputs.destination(folder), name, blob)
                 return {"path": str(target), "fileName": target.name, "size": size, "mimeType": mime, "saved": written}
             return {"fileName": name, "size": size, "mimeType": mime,
                     **extract(blob, name, mime, self.args.get("maxChars", 12000))}
@@ -798,7 +799,7 @@ class CourseTools:
 
     def download_file(self):
         if self.args.get("downloadPath"):
-            destination(self.args["downloadPath"])
+            self.outputs.destination(self.args["downloadPath"])
         data = self.file_data(self.args)
         result = self.file_result(data)
         if self.args.get("topicId") and result.get("path"):
@@ -892,7 +893,7 @@ class CourseTools:
 
     def get_syllabus(self):
         if self.args.get("downloadPath"):
-            destination(self.args["downloadPath"])
+            self.outputs.destination(self.args["downloadPath"])
         overview = self.attempt("course overview", lambda: self.read("/overview"), {}, (404,))
         raw = self.attempt("syllabus attachment", lambda: self.read("/overview/attachment", mode="file"),
                            absent=(404,))
@@ -949,9 +950,10 @@ class CourseTools:
 
         records = self.saved_records()
         if self.args.get("syncFolder"):
-            folder = destination(self.args["syncFolder"])
+            folder = self.outputs.destination(self.args["syncFolder"])
             manifest_file = folder / ".brightspace-sync.json"
-            if not manifest_file.is_file() or manifest_file.is_symlink():
+            self.outputs.file(manifest_file)
+            if not manifest_file.is_file():
                 raise Problem("The folder does not contain a readable Brightspace sync manifest.", "not_found")
             try:
                 manifest = json.loads(manifest_file.read_text())
@@ -1051,7 +1053,7 @@ class CourseTools:
     def download_course_files(self):
         import json
 
-        folder = destination(self.args["downloadPath"])
+        folder = self.outputs.destination(self.args["downloadPath"])
         jobs = self.bulk_plan()
         if self.args.get("dryRun"):
             return self.result(planned=len(jobs), files=[str(Path(*map(safe_name, path), safe_name(name)))
@@ -1061,8 +1063,9 @@ class CourseTools:
         byte_limit = self.args.get("maxTotalMB", 5120) * 1024**2
         end = min(self.b.deadline, time.monotonic() + self.args.get("maxMinutes", 8) * 60)
         manifest = folder / ".brightspace-sync.json"
+        self.outputs.file(manifest)
         records = {}
-        if manifest.is_file() and not manifest.is_symlink():
+        if manifest.is_file():
             saved = json.loads(manifest.read_text())
             if not same(saved.get("courseId"), self.cid) or saved.get("baseUrl") != self.b.base:
                 raise Problem("Choose a sync folder dedicated to this course and tenant.")
@@ -1077,9 +1080,14 @@ class CourseTools:
             if not target_folder.resolve().is_relative_to(folder):
                 self.errors.append({"kind": "invalid_destination", "file": name})
                 continue
-            target_folder.mkdir(parents=True, exist_ok=True)
             indicated = target_folder / safe_name(name)
-            if existing == "skip" and indicated.is_file() and not indicated.is_symlink():
+            try:
+                self.outputs.file(indicated)
+                target_folder = self.outputs.make_directory(target_folder)
+            except DestinationDenied as exc:
+                self.errors.append({"kind": "invalid_destination", "file": name, "error": str(exc)})
+                continue
+            if existing == "skip" and indicated.is_file():
                 target, written = indicated, False
             else:
                 blob = None
@@ -1094,7 +1102,7 @@ class CourseTools:
                     if length > byte_limit - size:
                         self.errors.append({"kind": "download_limit", "file": name})
                         continue
-                    target, written = save_file(target_folder, name, blob, existing)
+                    target, written = save_file(self.outputs, target_folder, name, blob, existing)
                     if written:
                         size += length
                 except (ValueError, OSError, Problem) as exc:
@@ -1103,6 +1111,8 @@ class CourseTools:
                             self.errors.append(exc.result)
                             break
                         self.errors.append({**exc.result, "file": name})
+                    elif isinstance(exc, DestinationDenied):
+                        self.errors.append({"kind": "invalid_destination", "file": name, "error": str(exc)})
                     else:
                         self.errors.append({"kind": "file_write_failed", "file": name})
                     continue
@@ -1113,7 +1123,8 @@ class CourseTools:
             skips += int(not written)
             if topic:
                 records[str(topic)] = {"path": str(target.relative_to(folder))}
-                atomic_json(manifest, {"baseUrl": self.b.base, "courseId": self.cid, "files": records})
+                atomic_json(manifest, {"baseUrl": self.b.base, "courseId": self.cid, "files": records},
+                            validate=self.outputs.file)
                 self.record_topics({str(topic): {"path": str(target)}})
         if processed < len(jobs):
             self.errors.append({"kind": "download_limit", "remaining": len(jobs) - processed})
@@ -1230,5 +1241,7 @@ class CourseTools:
 def execute(browser, action, args):
     try:
         return getattr(CourseTools(browser, args), action)()
+    except DestinationDenied as exc:
+        raise Problem(str(exc), "invalid_destination") from None
     except ValueError as exc:
         raise Problem(str(exc)) from None

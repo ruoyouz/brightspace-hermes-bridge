@@ -19,7 +19,7 @@ plugin = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = plugin
 spec.loader.exec_module(plugin)
 
-from brightspace_test.bridge_files import calendar_file
+from brightspace_test.bridge_files import DestinationDenied, OutputPaths, calendar_file, save_file
 from brightspace_test.browser_bridge import Browser, is_duo, login_input
 from brightspace_test.operations import CourseTools, Problem
 
@@ -28,7 +28,13 @@ class BridgeTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.folder = Path(temp.name)
+        self.folder = Path(temp.name).resolve()
+        self.write_guard = Mock(return_value=None)
+        safety = ModuleType("agent.file_safety")
+        safety.get_write_denied_error = self.write_guard
+        modules = patch.dict(sys.modules, {"agent.file_safety": safety})
+        modules.start()
+        self.addCleanup(modules.stop)
         self.browser = Browser({
             "settings": {"base": "https://brightspace.test", "timeout": 120, "duo_push": True,
                          "save_cookies": True, "active_only": True},
@@ -182,8 +188,74 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(result, {"result": {"courses": []}})
         self.assertFalse(captured["directory"].exists())
 
+    def test_single_file_and_collision_paths_honor_hermes_denials(self):
+        outputs = OutputPaths(self.folder)
+        original = self.folder / "notes.txt"
+        original.write_bytes(b"existing")
+        self.write_guard.side_effect = lambda path: "Hermes denied that file" if path == str(original) else None
+        with self.assertRaisesRegex(DestinationDenied, "Hermes denied"):
+            save_file(outputs, self.folder, original.name, b"remote", existing="replace")
+        self.assertEqual(original.read_bytes(), b"existing")
+
+        collision = self.folder / "notes (1).txt"
+        self.write_guard.side_effect = lambda path: "Hermes denied that file" if path == str(collision) else None
+        with self.assertRaisesRegex(DestinationDenied, "Hermes denied"):
+            save_file(outputs, self.folder, original.name, b"remote")
+        self.assertEqual(list(self.folder.iterdir()), [original])
+
+    def test_missing_folders_are_all_checked_before_creation(self):
+        root = self.folder / "downloads"
+        child = root / "module"
+        self.write_guard.side_effect = lambda path: "Hermes denied that folder" if path == str(root) else None
+        with self.assertRaisesRegex(DestinationDenied, "Hermes denied"):
+            OutputPaths(root).make_directory(child)
+        self.assertFalse(root.exists())
+        self.assertIn(str(root), [call.args[0] for call in self.write_guard.call_args_list])
+
+    def test_sync_rejects_symlinks_outside_download_root_and_denied_manifests(self):
+        root = self.folder / "downloads"
+        root.mkdir()
+        outside = self.folder / "outside"
+        outside.mkdir()
+        (root / "link").symlink_to(outside, target_is_directory=True)
+        self.browser.cfg["download_root"] = str(root)
+        outputs = OutputPaths(root)
+        with self.assertRaisesRegex(DestinationDenied, "download root"):
+            outputs.destination(str(root / "link"))
+        (root / "notes.txt").symlink_to(outside / "notes.txt")
+        with self.assertRaises(DestinationDenied):
+            save_file(outputs, root, "notes.txt", b"remote", existing="replace")
+        self.assertFalse((outside / "notes.txt").exists())
+
+        manifest = root / ".brightspace-sync.json"
+        self.write_guard.side_effect = lambda path: "Hermes denied that manifest" if path == str(manifest) else None
+        tools = CourseTools(self.browser, {"courseId": 1, "downloadPath": str(root)})
+        tools.bulk_plan = Mock(return_value=[([], "notes.txt", {"topicId": 1}, b"remote")])
+        with self.assertRaisesRegex(DestinationDenied, "Hermes denied"):
+            tools.download_course_files()
+        self.assertFalse(manifest.exists())
+
+    def test_calendar_export_honors_guard_on_final_file(self):
+        target = self.folder / "calendar.ics"
+        self.write_guard.side_effect = lambda path: "Hermes denied that calendar" if path == str(target) else None
+        with self.assertRaisesRegex(DestinationDenied, "Hermes denied"):
+            calendar_file(OutputPaths(self.folder), self.folder, "calendar", [], "brightspace.test", True, None)
+        self.assertFalse(target.exists())
+
+    def test_browser_workspace_falls_back_only_for_long_socket_paths(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as preferred:
+            with patch.object(tempfile, "gettempdir", return_value=preferred):
+                with plugin.browser_directory() as directory:
+                    self.assertEqual(Path(directory).parent, Path(preferred))
+        long_directory = self.folder / ("long-" + "x" * 100)
+        long_directory.mkdir()
+        with patch.object(tempfile, "gettempdir", return_value=str(long_directory)):
+            with plugin.browser_directory() as directory:
+                self.assertEqual(Path(directory).parent, Path("/tmp"))
+        self.assertEqual(list(long_directory.iterdir()), [])
+
     def test_calendar_is_folded(self):
-        path = calendar_file(self.folder, "calendar", [{
+        path = calendar_file(OutputPaths(self.folder), self.folder, "calendar", [{
             "type": "quiz", "courseId": 1, "id": 2, "date": datetime(2027, 1, 1, tzinfo=timezone.utc),
             "title": "語" * 55 + "\nSUMMARY:spurious line", "courseName": "Course", "url": "https://brightspace.test",
         }], "brightspace.test", True, 15)
