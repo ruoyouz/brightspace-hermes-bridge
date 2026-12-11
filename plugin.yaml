@@ -1,7 +1,47 @@
 name: brightspace-hermes-bridge
-version: "0.2.1"
+version: "0.3.0"
 description: Read Brightspace courses and download coursework through the Hermes browser.
 author: Brightspace Hermes Bridge contributors
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=1.0.0"
+license: GPL-3.0-only
+tags: [education, brightspace, browser]
+requires_env:
+  - name: BRIGHTSPACE_BASE_URL
+    description: HTTPS origin of your Brightspace site.
+    secret: false
+optional_env:
+  - name: BRIGHTSPACE_USERNAME
+    description: Institution username used for automatic sign-in.
+    secret: true
+  - name: BRIGHTSPACE_PASSWORD
+    description: Institution password used for automatic sign-in.
+    secret: true
+  - name: BRIGHTSPACE_LOGIN_URL
+    description: Full URL that starts institution sign-in.
+  - name: BRIGHTSPACE_LOGIN_ORIGINS
+    description: Comma-separated HTTPS origins allowed to receive sign-in credentials.
+  - name: BRIGHTSPACE_LOGIN_BUTTON_SELECTOR
+    description: CSS selector for the single sign-on entry control.
+  - name: BRIGHTSPACE_USERNAME_SELECTOR
+    description: CSS selector for the username field.
+  - name: BRIGHTSPACE_PASSWORD_SELECTOR
+    description: CSS selector for the password field.
+  - name: BRIGHTSPACE_SUBMIT_SELECTOR
+    description: CSS selector that submits a credential step.
+  - name: BRIGHTSPACE_SAVE_COOKIES
+    description: Reuse tenant cookies in memory between bridge browser sessions.
+  - name: BRIGHTSPACE_DUO_AUTO_PUSH
+    description: Select Duo Push if Duo presents an authentication method choice.
+  - name: BRIGHTSPACE_ACTIVE_ONLY
+    description: Include active enrollments by default.
+  - name: BRIGHTSPACE_BROWSER_TIMEOUT
+    description: Browser call timeout in seconds.
+  - name: BRIGHTSPACE_MAX_FILE_MB
+    description: Per-file cap in MiB. Zero means no cap.
+  - name: BRIGHTSPACE_MEDIA_ORIGINS
+    description: Comma-separated HTTPS origins of additional trusted video players.
 provides_tools:
   - brightspace_courses
   - brightspace_coursework

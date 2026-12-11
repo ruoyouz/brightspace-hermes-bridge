@@ -3,19 +3,21 @@
 import fcntl
 import hashlib
 import json
-import os
+import socket
 import tempfile
 import uuid
 from enum import Enum
 from pathlib import Path
+from threading import Event, Thread
 from urllib.parse import urlsplit
 
 from .bridge_files import atomic_json
 from .operations import TOOLS
 
 PLUGIN = "brightspace-hermes-bridge"
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 ROOT = Path(__file__).resolve().parent
+SESSION_COOKIES = {}
 
 
 def origin(value):
@@ -29,6 +31,7 @@ def origin(value):
 
 
 def settings():
+    from agent.secret_scope import get_secret
     from hermes_cli.config import get_env_value
 
     def env(name, default=""):
@@ -59,7 +62,8 @@ def settings():
     return {
         "base": base, "start": start, "login_origins": sorted(login_origins),
         "media_origins": sorted(media_origins),
-        "username": env("USERNAME"), "password": env("PASSWORD"),
+        "username": get_secret("BRIGHTSPACE_USERNAME") or "",
+        "password": get_secret("BRIGHTSPACE_PASSWORD") or "",
         "username_selector": env("USERNAME_SELECTOR"), "password_selector": env("PASSWORD_SELECTOR"),
         "submit_selector": env("SUBMIT_SELECTOR"), "login_button_selector": env("LOGIN_BUTTON_SELECTOR"),
         "duo_push": flag("DUO_AUTO_PUSH", "true"), "save_cookies": flag("SAVE_COOKIES", "true"),
@@ -77,14 +81,7 @@ def json_result(result):
 
 
 def ask_duo(ctx, challenge, context):
-    # Hermes binds the gateway/TUI human-input callback around the outer tool call.
     callback = getattr(context.get("parent_agent"), "clarify_callback", None)
-    if callback is None:
-        try:
-            from tools.mcp.elicitation import current_form_asker
-        except ImportError:
-            return None
-        callback = current_form_asker()
     if callback is None:
         return None
     response = json_result(ctx.dispatch_tool(
@@ -120,6 +117,75 @@ def run(ctx, action, args, **context):
                   "kind": "storage"}
     return json.dumps(result, ensure_ascii=False)
 
+
+def browser_call(ctx, payload, session, context):
+    # Browser Use runs its Python driver on the Hermes host. Pass secrets only
+    # through a one-shot local socket in a private temporary directory.
+    config = payload["settings"]
+    stop = Event()
+    reply = []
+    with tempfile.TemporaryDirectory(prefix="hermes-bs-", dir="/tmp") as temporary, socket.socket(
+        socket.AF_UNIX, socket.SOCK_STREAM
+    ) as listener:
+        endpoint = str(Path(temporary) / "bridge.sock")
+        payload["scratch"] = temporary
+        request = json.dumps(payload).encode() + b"\n"
+        listener.bind(endpoint)
+        listener.listen(1)
+        listener.settimeout(0.25)
+
+        def exchange():
+            while not stop.is_set():
+                try:
+                    connection, _ = listener.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                try:
+                    with connection:
+                        connection.settimeout(config["timeout"])
+                        connection.sendall(request)
+                        with connection.makefile("rb") as stream:
+                            data = stream.readline()
+                        if data:
+                            reply.append(json.loads(data))
+                except (OSError, ValueError):
+                    pass
+                return
+
+        worker = Thread(target=exchange, daemon=True)
+        worker.start()
+        try:
+            # Leave only origin literals in the dispatch for Hermes' URL routing.
+            targets = sorted({*config["login_origins"], *config["media_origins"]})
+            if payload["action"] == "get_video_transcript" and payload["args"].get("videoUrl"):
+                targets.append(origin(payload["args"]["videoUrl"]))
+            code = (
+                "# Using the Brightspace browser\n"
+                "import runpy\n"
+                f"_brightspace_origins = {targets!r}\n"
+                f"runpy.run_path({str(ROOT / 'browser_bridge.py')!r}, "
+                f"init_globals={{'endpoint': {endpoint!r}, 'browser': globals().copy()}})\n"
+            )
+            dispatched = ctx.dispatch_tool(
+                "browser_exec", {"code": code, "session": session, "timeout_s": config["timeout"]},
+                task_id=context.get("task_id"),
+                **({"parent_agent": context["parent_agent"]} if context.get("parent_agent") else {}),
+            )
+        finally:
+            stop.set()
+            worker.join(timeout=1)
+        if reply:
+            return reply[0]
+        response = json_result(dispatched)
+        status = str((response or {}).get("error", "")).lower() if isinstance(response, dict) else ""
+        message = "Hermes browser_exec could not complete the Brightspace request."
+        if "unknown tool" in status or "missing" in status:
+            message = "Enable Browser Automation using hermes tools."
+        return {"result": {"error": message, "kind": "browser"}}
+
+
 def invoke(ctx, action, args, context):
     from plugins.plugin_storage import plugin_data_dir
 
@@ -127,59 +193,39 @@ def invoke(ctx, action, args, context):
     account = digest(config["base"], config["username"])
     data = plugin_data_dir(PLUGIN) / account
     data.mkdir(mode=0o700, exist_ok=True)
+    cache_key = str(data)
     conversation = context.get("conversation_id") or context.get("session_id") or context.get("task_id") or "default"
-    cookies = data / "cookies.json"
     generation = data / "browser-generation.json"
     with (data / "browser.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         active_generation = generation.read_text() if generation.is_file() else ""
-        session = "brightspace-" + digest(str(data), conversation, active_generation)
+        session = "brightspace-" + digest(cache_key, conversation, active_generation)
         if not config["save_cookies"]:
-            cookies.unlink(missing_ok=True)
+            SESSION_COOKIES.pop(cache_key, None)
+            (data / "cookies.json").unlink(missing_ok=True)  # Remove a legacy jar on opt-out.
+        cached = SESSION_COOKIES.get(cache_key, [])
         if action == "get_server_info":
             return {
                 "version": VERSION, "baseUrl": config["base"], "saveCookies": config["save_cookies"],
-                "hasSavedSession": cookies.is_file(), "hasCredentials": bool(config["username"] and config["password"]),
+                "hasSavedSession": bool(cached), "hasCredentials": bool(config["username"] and config["password"]),
                 "browserTool": "browser_exec",
             }
-        # Pass credentials through a private local file, outside tool args and browser stdout.
-        with tempfile.TemporaryDirectory(prefix="hermes-brightspace-") as temporary:
-            request = Path(temporary) / "request.json"
-            result = Path(temporary) / "result.json"
-            with open(request, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
-                json.dump({"settings": config, "action": action, "args": args, "state": str(data),
-                           "session": session, "result": str(result), "duo_approved": context.get("duo_approved", False)}, stream)
-            # Keep absolute destinations as literals so Hermes can apply its browser URL policy.
-            targets = [config["base"], config["start"], *config["login_origins"], *config["media_origins"]]
-            if action == "get_video_transcript" and args.get("videoUrl"):
-                targets.append(origin(args["videoUrl"]))
-            code = (
-                "# Using the Brightspace browser\n"
-                "import runpy\n"
-                f"_brightspace_origins = {targets!r}\n"
-                f"runpy.run_path({str(ROOT / 'browser_bridge.py')!r}, "
-                f"init_globals={{'request_path': {str(request)!r}, 'browser': globals().copy()}})\n"
-            )
-            response = ctx.dispatch_tool(
-                "browser_exec", {"code": code, "session": session, "timeout_s": config["timeout"]},
-                task_id=context.get("task_id"),
-            )
-            if action == "sign_out":
-                cookies.unlink(missing_ok=True)
-                atomic_json(generation, uuid.uuid4().hex)
-            if result.exists():
-                return json.loads(result.read_text())
-            response = json_result(response)
-            status = str((response or {}).get("error", "")).lower() if isinstance(response, dict) else ""
-            message = "Hermes browser_exec could not complete the Brightspace request."
-            if "unknown tool" in status or "missing" in status:
-                message = "Enable Hermes Browser Automation and install its Browser Use runtime."
-            return {"error": message, "kind": "browser"}
+        reply = browser_call(ctx, {
+            "settings": config, "action": action, "args": args, "state": str(data), "session": session,
+            "cookies": cached, "duo_approved": context.get("duo_approved", False),
+        }, session, context)
+        if action == "sign_out":
+            SESSION_COOKIES.pop(cache_key, None)
+            (data / "cookies.json").unlink(missing_ok=True)  # Remove any legacy jar on sign-out.
+            atomic_json(generation, uuid.uuid4().hex)
+        elif config["save_cookies"] and "cookies" in reply:
+            SESSION_COOKIES[cache_key] = reply["cookies"]
+        return reply["result"]
 
 
 MFA_GUIDANCE = (
-    " Sign-in is automatic. If the result has kind mfa_required, present its prompt and any three-digit "
-    "number to the user, wait for their reply, then retry this same action in this conversation."
+    " Sign-in is automatic. If the result has kind mfa_required, use Hermes’ clarify tool if available to show its prompt and any three-digit "
+    "number to the user. Wait for approval before retrying the same action in this conversation. On unattended runs, report the pending challenge."
 )
 
 # Public actions map to the original operations, including two pairs that share inputs and a route.

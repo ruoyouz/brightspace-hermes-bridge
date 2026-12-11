@@ -1,8 +1,9 @@
-"""Run inside Hermes browser_exec. Browser cookies and tokens stay out of tool output."""
+"""Run inside Hermes browser_exec. Browser login data stays out of tool output."""
 
 import base64
 import json
 import re
+import socket
 import sys
 import time
 import uuid
@@ -10,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 # browser_exec invokes this module with runpy from its own interpreter.
-if "request_path" in globals():
+if "endpoint" in globals():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from bridge_files import atomic_json
     from operations import execute, Problem
@@ -157,15 +158,15 @@ class Browser:
         self.args = request["args"]
         self.base = self.cfg["base"]
         self.data = Path(request["state"])
-        self.scratch = Path(request.get("result", self.data / "result.json")).parent
-        self.cookie_path = self.data / "cookies.json"
+        self.scratch = Path(request.get("scratch", self.data))
+        self.cookies = request.get("cookies", [])
+        self.saved_cookies = None
         self.flow_path = self.data / (request["session"] + ".json")
         self.flow = read_state(self.flow_path)
         self.helpers = helpers
         self.approval_reported = request.get("duo_approved", False)
         self.duo_resume_until = 0
         self.duo_activated = False
-        self.token = None
         self.versions = {}
         self.user = None
         self.deadline = time.monotonic() + self.cfg["timeout"] - 7
@@ -197,7 +198,7 @@ class Browser:
         self.helpers["wait_for_load"]()
 
     def site_cookies(self):
-        urls = [self.base + path for path in ("/", "/d2l/home", "/d2l/api/versions/", "/d2l/lp/auth/oauth2/token", "/content/")]
+        urls = [self.base + path for path in ("/", "/d2l/home", "/d2l/api/versions/", "/content/")]
         host = urlsplit(self.base).hostname
         return [
             item for item in self.cdp("Network.getCookies", urls=urls).get("cookies", [])
@@ -206,7 +207,10 @@ class Browser:
 
     def save_cookies(self):
         if self.cfg["save_cookies"]:
-            atomic_json(self.cookie_path, {"cookies": self.site_cookies()})
+            try:
+                self.saved_cookies = self.site_cookies()
+            except (Problem, RuntimeError, OSError):
+                pass  # The backend can still handle cookies in its own browser.
 
     def restore_cookies(self):
         if not self.cfg["save_cookies"]:
@@ -214,7 +218,7 @@ class Browser:
         field_names = {"name", "value", "path", "secure", "httpOnly", "sameSite", "expires", "partitionKey"}
         host = urlsplit(self.base).hostname
         cookies = []
-        for item in read_state(self.cookie_path).get("cookies", []):
+        for item in self.cookies:
             domain = item.get("domain", "")
             if not domain or (host != domain.lstrip(".") and not host.endswith("." + domain.lstrip("."))):
                 continue
@@ -234,10 +238,15 @@ class Browser:
     def open_home(self):
         if not self.current_url():
             self.helpers["new_tab"]("about:blank")
-        remembered = self.flow.get("authenticated") or (self.cfg["save_cookies"] and self.cookie_path.is_file())
-        self.restore_cookies()
+        remembered = self.flow.get("authenticated")
+        if self.cfg["save_cookies"]:
+            self.restore_cookies()
+            try:
+                remembered = remembered or bool(self.site_cookies())
+            except (Problem, RuntimeError, OSError):
+                pass
         home = self.base + "/d2l/home"
-        self.flow = {"started": time.time(), "try_login_url": remembered and self.cfg["start"] != home}
+        self.flow = {"started": time.time(), "try_login_url": bool(remembered and self.cfg["start"] != home)}
         self.navigate(home if remembered else self.cfg["start"])
 
     def sign_out(self):
@@ -247,42 +256,35 @@ class Browser:
             if not self.current_url():
                 self.helpers["new_tab"]("about:blank")
             if scope == "everywhere":
-                self.restore_cookies()
-                self.navigate(self.base + "/d2l/logout")
-                ended = "ended" if not self.mint() else "not_confirmed"
+                try:
+                    self.restore_cookies()
+                    self.navigate(self.base + "/d2l/logout")
+                    ended = "ended" if not self.check_session() else "not_confirmed"
+                except (Problem, RuntimeError, OSError):
+                    pass  # Clear the local session even if server sign-out could not be verified.
             for item in self.site_cookies():
                 parameters = {key: item[key] for key in ("name", "domain", "path", "partitionKey") if key in item}
                 self.cdp("Network.deleteCookies", **parameters)
             self.navigate("about:blank")
         finally:
-            self.cookie_path.unlink(missing_ok=True)
             self.flow_path.unlink(missing_ok=True)
         return {"status": "signed_out", "scope": scope, "brightspaceServerSignOut": ended} if scope == "everywhere" else {
             "status": "signed_out", "scope": scope
         }
 
-    def mint(self):
+    def check_session(self):
+        self.user = None
         if site(self.current_url()) != self.base:
-            return None
-        return self.evaluate(r"""(async () => {
-            let csrf = window.D2L?.LP?.Web?.Authentication?.Xsrf?.GetXsrfToken?.()
-                || localStorage.getItem('XSRF.Token') || document.querySelector('meta[name="d2l-xsrf-token"]')?.content
-                || window.D2L?.LP?.Web?.Authentication?.Xsrf?.GetToken?.();
-            if (!csrf) {
-                const home = await fetch('/d2l/home', {redirect:'manual', signal:AbortSignal.timeout(10000)});
-                if (!home.ok) return null;
-                const doc = new DOMParser().parseFromString(await home.text(), 'text/html');
-                csrf = doc.querySelector('meta[name="d2l-xsrf-token"]')?.content;
-            }
-            if (!csrf) return null;
-            const response = await fetch('/d2l/lp/auth/oauth2/token', {
-                method:'POST', redirect:'manual', signal:AbortSignal.timeout(10000),
-                headers:{'content-type':'application/x-www-form-urlencoded','x-csrf-token':csrf},
-                body:'scope=*:*:*'
-            });
-            if (!response.ok) return null;
-            return (await response.json().catch(() => null))?.access_token || null;
-        })()""")
+            return False
+        try:
+            identity = self.api("lp", "/users/whoami", retry=False)
+        except Problem as exc:
+            if exc.result.get("status") not in {401, 403, 415}:
+                raise
+            return False
+        if isinstance(identity, dict) and identity.get("Identifier") is not None:
+            self.user = identity
+        return self.user is not None
 
     def duo_frame(self, url):
         if is_duo(url):
@@ -424,8 +426,7 @@ class Browser:
                     unsupported_since = None
                 if time.monotonic() - last_probe >= 2 and current_site == self.base:
                     last_probe = time.monotonic()
-                    self.token = self.mint()
-                    if self.token:
+                    if self.check_session():
                         self.save_cookies()
                         self.flow = {"authenticated": True}
                         return
@@ -534,7 +535,7 @@ class Browser:
             except Exception:
                 pass  # Closing the tab also drops its reader.
 
-    def fetch(self, path, mode="json", limit=None, bearer=True, retry=True):
+    def fetch(self, path, mode="json", limit=None, retry=True):
         if not path.startswith("/") or path.startswith("//"):
             raise Problem("Brightspace returned an invalid request path.", "invalid_input")
         if time.monotonic() >= self.deadline:
@@ -545,15 +546,15 @@ class Browser:
         effective_limit = min(limits) if limits else None
         download_key = "brightspace-download-" + uuid.uuid4().hex if mode == "file" else None
         parameters = json.dumps({
-            "path": path, "token": self.token if bearer and path.startswith("/d2l/api/") else None,
-            "key": download_key, "limit": effective_limit,
+            "path": path, "key": download_key, "limit": effective_limit,
         })
-        reply = self.evaluate(r"""(async ({path, token, key, limit}) => {
-            const headers = token ? {Authorization: 'Bearer ' + token} : {};
+        reply = self.evaluate(r"""(async ({path, key, limit}) => {
             const controller = new AbortController();
             const timer = setTimeout(() => controller.abort(), 20000);
             try {
-                const response = await fetch(path, {headers, mode:'same-origin', signal:controller.signal});
+                const response = await fetch(path, {credentials:'same-origin', mode:'same-origin',
+                    redirect:key ? 'follow' : 'manual', signal:controller.signal});
+                if (response.type === 'opaqueredirect') return {status:401};
                 if (!response.ok) return {status:response.status};
                 if (!key) {
                     try { return {data:await response.json()}; }
@@ -577,10 +578,9 @@ class Browser:
             raise Problem("Brightspace did not respond within the request time budget.", "timeout")
         if "status" in reply:
             status = reply["status"]
-            if status == 401 and retry and self.token:
-                self.token = None
+            if status == 401 and retry and self.user:
                 self.authenticate(refresh=True)
-                return self.fetch(path, mode, limit, bearer, retry=False)
+                return self.fetch(path, mode, limit, retry=False)
             if status == 413 and effective_limit is not None:
                 raise Problem("The file exceeds the configured download size limit.", "too_large", status=status)
             kind = {401: "session_expired", 403: "permission", 404: "not_found", 413: "too_large",
@@ -592,7 +592,7 @@ class Browser:
 
     def api(self, product, path, **kwargs):
         if not self.versions:
-            versions = self.fetch("/d2l/api/versions/", bearer=False)
+            versions = self.fetch("/d2l/api/versions/", retry=False)
             self.versions = {}
             for item in versions:
                 key = item.get("ProductCode")
@@ -622,30 +622,33 @@ class Browser:
         return self.user
 
 
-def main(request, helpers):
-    browser_client = Browser(request, helpers)
-    action = request["action"]
-    if action == "sign_out":
+def main(browser_client):
+    if browser_client.action == "sign_out":
         return browser_client.sign_out()
-    if not (action == "get_video_transcript" and request["args"].get("videoUrl") and
-            site(request["args"]["videoUrl"]) != browser_client.base):
+    url = browser_client.args.get("videoUrl") if browser_client.action == "get_video_transcript" else None
+    if not url or site(url) == browser_client.base:
         browser_client.authenticate()
-    if action == "sign_in":
+    if browser_client.action == "sign_in":
         return {"status": "signed_in", "user": browser_client.whoami(),
                 "saveCookies": browser_client.cfg["save_cookies"]}
-    return execute(browser_client, action, request["args"])
+    return execute(browser_client, browser_client.action, browser_client.args)
 
 
-if "request_path" in globals():
-    request_file = Path(request_path)
-    payload = json.loads(request_file.read_text())
-    request_file.unlink()
-    try:
-        outcome = main(payload, browser)
-    except Problem as failure:
-        outcome = failure.result
-    except Exception as failure:
-        # Exception text can include evaluated code, credentials or HTTP headers.
-        outcome = {"error": "The browser or Brightspace returned an unexpected response.",
-                   "kind": "browser", "detail": type(failure).__name__}
-    atomic_json(Path(payload["result"]), outcome)
+if "endpoint" in globals():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.connect(endpoint)
+        with channel.makefile("rb") as incoming:
+            payload = json.loads(incoming.readline())
+        browser_client = Browser(payload, browser)
+        try:
+            outcome = main(browser_client)
+        except Problem as failure:
+            outcome = failure.result
+        except Exception as failure:
+            # Browser errors can contain evaluated code, so return just the type.
+            outcome = {"error": "The browser or Brightspace returned an unexpected response.",
+                       "kind": "browser", "detail": type(failure).__name__}
+        response = {"result": outcome}
+        if browser_client.saved_cookies is not None:
+            response["cookies"] = browser_client.saved_cookies
+        channel.sendall(json.dumps(response).encode() + b"\n")

@@ -1,6 +1,8 @@
 import base64
 import importlib.util
 import json
+import re
+import socket
 import stat
 import sys
 import tempfile
@@ -17,7 +19,7 @@ plugin = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = plugin
 spec.loader.exec_module(plugin)
 
-from brightspace_test.bridge_files import atomic_json, calendar_file
+from brightspace_test.bridge_files import calendar_file
 from brightspace_test.browser_bridge import Browser, is_duo, login_input
 from brightspace_test.operations import CourseTools, Problem
 
@@ -114,9 +116,13 @@ class BridgeTests(unittest.TestCase):
     def test_file_cap_is_opt_in(self):
         hermes = ModuleType("hermes_cli")
         config = ModuleType("hermes_cli.config")
+        agent = ModuleType("agent")
+        secret_scope = ModuleType("agent.secret_scope")
         values = {"BRIGHTSPACE_BASE_URL": "https://brightspace.test"}
         config.get_env_value = values.get
-        with patch.dict(sys.modules, {"hermes_cli": hermes, "hermes_cli.config": config}):
+        secret_scope.get_secret = values.get
+        with patch.dict(sys.modules, {"hermes_cli": hermes, "hermes_cli.config": config,
+                                      "agent": agent, "agent.secret_scope": secret_scope}):
             self.assertIsNone(plugin.settings()["max_file"])
             for value in ("0", ""):
                 values["BRIGHTSPACE_MAX_FILE_MB"] = value
@@ -149,10 +155,34 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(failure.exception.result["kind"], "too_large")
         self.assertFalse((self.folder / "over-limit").exists())
 
-    def test_cookie_state_is_private_and_calendar_is_folded(self):
-        jar = self.folder / "cookies.json"
-        atomic_json(jar, {"cookies": []})
-        self.assertEqual(stat.S_IMODE(jar.stat().st_mode), 0o600)
+    def test_browser_secrets_use_a_private_socket_instead_of_tool_arguments(self):
+        captured = {}
+
+        def dispatch(_name, args, **_context):
+            self.assertNotIn("private-password", args["code"])
+            self.assertNotIn("private-cookie", args["code"])
+            endpoint = re.search(r"'endpoint': '([^']+)'", args["code"])[1]
+            captured["directory"] = Path(endpoint).parent
+            self.assertEqual(stat.S_IMODE(captured["directory"].stat().st_mode), 0o700)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+                channel.connect(endpoint)
+                with channel.makefile("rb") as incoming:
+                    payload = json.loads(incoming.readline())
+                self.assertEqual(payload["settings"]["password"], "private-password")
+                self.assertEqual(payload["cookies"][0]["value"], "private-cookie")
+                self.assertEqual([path.name for path in captured["directory"].iterdir()], ["bridge.sock"])
+                channel.sendall(b'{"result":{"courses": []}}\n')
+            return "{}"
+
+        result = plugin.browser_call(Mock(dispatch_tool=dispatch), {
+            "settings": {"login_origins": ["https://brightspace.test"], "media_origins": [], "timeout": 20,
+                         "password": "private-password"}, "action": "get_my_courses", "args": {},
+            "cookies": [{"name": "session", "value": "private-cookie"}],
+        }, "test-browser", {})
+        self.assertEqual(result, {"result": {"courses": []}})
+        self.assertFalse(captured["directory"].exists())
+
+    def test_calendar_is_folded(self):
         path = calendar_file(self.folder, "calendar", [{
             "type": "quiz", "courseId": 1, "id": 2, "date": datetime(2027, 1, 1, tzinfo=timezone.utc),
             "title": "語" * 55 + "\nSUMMARY:spurious line", "courseName": "Course", "url": "https://brightspace.test",

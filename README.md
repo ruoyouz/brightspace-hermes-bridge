@@ -13,7 +13,7 @@ hermes plugins doctor --ci "$HERMES_HOME/plugins/brightspace-hermes-bridge"
 hermes plugins enable brightspace-hermes-bridge
 ```
 
-**Browser Use is required.** If you haven’t enabled it yet, run `hermes tools` and enable **Browser Automation** for the chat surface you use. The bridge requires a Hermes release that provides `browser_exec` and the plugin dispatch API. Start a new Hermes session after setup to pick up the plugin’s tools.
+**Browser Use is required.** If you haven’t enabled it yet, run `hermes tools` and enable **Browser Automation** for the chat surface you use. The bridge requires Hermes 1.0.0 or later on a Unix-like host. Start a new Hermes session after setup to pick up the plugin’s tools.
 
 ## Brightspace environment variables
 
@@ -30,7 +30,7 @@ Set these variables in `$HERMES_HOME/.env` or in the environment that starts Her
 | `BRIGHTSPACE_USERNAME_SELECTOR` | Optional | Identifies the username field by CSS selector, such as `#username`. Leave unset to use automatic field detection. |
 | `BRIGHTSPACE_PASSWORD_SELECTOR` | Optional | Identifies the password field by CSS selector, such as `#password`. Leave unset to use automatic field detection. |
 | `BRIGHTSPACE_SUBMIT_SELECTOR` | Optional | Identifies the button that submits the current credential step, such as `button[type="submit"]`. Set it when the bridge fills the fields but chooses the wrong button or cannot find one. |
-| `BRIGHTSPACE_SAVE_COOKIES` | Optional | Defaults to `true` so a fresh browser session can reuse a Brightspace sign-in. Set it to `false` to delete the bridge’s saved cookie file on the next call and keep cookies only in the live browser. |
+| `BRIGHTSPACE_SAVE_COOKIES` | Optional | Defaults to `true` so a fresh bridge browser session can reuse Brightspace cookies while the same Hermes process is running. Set it to `false` to clear the bridge’s in-memory cache and disable that reuse. Your browser provider controls its own cookie storage. |
 | `BRIGHTSPACE_DUO_AUTO_PUSH` | Optional | Defaults to `true`, so the bridge selects Duo Push if Duo presents a choice. You still approve the request in Duo Mobile. Set it to `false` if you want to choose the method yourself in the browser. |
 | `BRIGHTSPACE_ACTIVE_ONLY` | Optional | Defaults to `true`, so requests across your enrollments start with active courses. Set it to `false` to include inactive enrollments in those requests. |
 | `BRIGHTSPACE_BROWSER_TIMEOUT` | Optional | Caps each call to Hermes’ browser tool in seconds. The default is `120` and allowed values are `20` through `1800`. |
@@ -50,9 +50,18 @@ Ask Hermes for what you need from Brightspace, such as your courses or upcoming 
 
 When Duo is required, Hermes pauses the request and shows the instructions in the current chat. Enter the displayed three-digit number in Duo Mobile if one appears, or tap **Approve** for a regular push. Confirm in Hermes once you have approved it. Hermes checks the same browser session and resumes the original Brightspace request. A chat surface without interactive prompts can relay the challenge as a chat reply and resume when you respond there.
 
-For a custom login flow, set the exact identity-provider origins and the CSS selectors for the credential fields or buttons if necessary. A persistent browser provider may save its own cookies independently of the bridge’s cookie setting.
+For a custom login flow, set the exact identity-provider origins and the CSS selectors for the credential fields or buttons if necessary. An unattended run with a pending Duo challenge returns the approval status so a user can resume it in an interactive session.
 
-The cookie file is scoped to the tenant, account, and Hermes profile. It stores Brightspace cookies, including HttpOnly cookies, with mode `0600`. Ask Hermes to sign out of Brightspace to clear the saved jar and the current bridge browser’s Brightspace cookies.
+### Session reuse
+
+The bridge can reuse cookies across browser sessions within one Hermes process. To retain a session across Hermes restarts, configure persistence in your Hermes browser provider. The bridge scopes its in-memory cache to the Hermes home, tenant and account. Sign out to clear that cache and the Brightspace cookies in the current browser. Sign-out also removes the legacy cookie file if one is present.
+
+## Access and storage
+
+- The selected Hermes browser connects to the configured Brightspace tenant, its sign-in provider, and Duo when required. It can also open video-player links and query a linked public Simple Syllabus library. The syllabus lookup sends the course subject, number, and section to the library.
+- The bridge retrieves credentials through Hermes’ scoped secret API and passes them to Browser Use through a private local socket during the tool call. It submits them only on configured sign-in origins. Brightspace API requests use the browser’s existing session. Session cookies and passwords stay in memory during bridge operations. Any browser-provider persistence is managed separately by Hermes or the provider.
+- Downloads use private temporary files before they are saved to the directory you specify. Course sync reads its local manifest and writes the saved-file record. Inline PDF extraction can run a local `pdftotext` executable if it is installed. The local socket and transfer work end with the tool call.
+- The bridge does not report usage or send telemetry.
 
 ## Tools
 
